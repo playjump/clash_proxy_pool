@@ -147,7 +147,7 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
             shutil.copyfileobj(r.raw, f)
     try:
         payload = gzip.decompress(tmp.read_bytes())
-    except gzip.BadGzipFile:
+    except (gzip.BadGzipFile, EOFError):
         tmp.unlink(missing_ok=True)
         raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
     tmp.write_bytes(payload)
