@@ -1,0 +1,31 @@
+[project]
+name = "clash-proxy-pool"
+version = "0.1.0"
+description = "Mihomo-based multi-node IP proxy pool for crawlers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0",
+    "requests>=2.31",
+]
+
+[project.scripts]
+clash-proxy-pool = "clash_proxy_pool.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/clash_proxy_pool"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires a real subscription URL and mihomo binary (default skipped)",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
