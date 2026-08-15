@@ -1,3 +1,4 @@
+import os
 import platform
 import subprocess
 from pathlib import Path
@@ -67,7 +68,7 @@ def test_ensure_bin_cached_reused(tmp_path, monkeypatch):
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setattr("os.access", lambda p, m: True)
     cached.parent.mkdir(parents=True, exist_ok=True)
-    cached.touch()
+    cached.write_bytes(b"\x7fELFfake-binary")  # 非 gzip 才能通过有效性检查
 
     def boom(*a, **k):
         raise AssertionError("must not hit the network when cached")
@@ -80,6 +81,72 @@ def test_ensure_bin_unsupported_platform(tmp_path, monkeypatch):
     monkeypatch.setattr("platform.system", lambda: "Windows")
     with pytest.raises(MihomoError, match="unsupported platform"):
         ensure_mihomo_bin()
+
+
+def _fake_download(monkeypatch, assets, payload):
+    """Install a requests.get mock serving the GitHub API and a gz asset."""
+    import gzip
+    import io
+
+    seen: list[str] = []
+
+    class FakeResp:
+        def __init__(self, url):
+            self.url = url
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"tag_name": "v1.19.29", "assets": assets}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def raw(self):
+            return io.BytesIO(gzip.compress(payload))
+
+    monkeypatch.setattr("requests.get", lambda url, **kw: (seen.append(url), FakeResp(url))[1])
+    return seen
+
+
+def test_ensure_bin_downloads_decompresses_and_selects_exact_asset(tmp_path, monkeypatch):
+    """精确匹配 '<prefix>-<tag>.gz'：不能选中 -compatible / -go1xx / .deb 等变体，且需解压。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    payload = b"\x7fELF" + b"\x00" * 64
+    assets = [
+        {"name": "mihomo-linux-amd64-compatible-v1.19.29.gz", "browser_download_url": "https://x/compatible"},
+        {"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/primary"},
+        {"name": "mihomo-linux-amd64-v1.19.29.deb", "browser_download_url": "https://x/deb"},
+    ]
+    seen = _fake_download(monkeypatch, assets, payload)
+    result = ensure_mihomo_bin()
+    assert result == tmp_path / "bin" / "mihomo"
+    assert result.read_bytes() == payload  # 已解压
+    assert os.access(result, os.X_OK)
+    assert seen[1] == "https://x/primary"  # 精确命中主 asset，未误选变体
+
+
+def test_ensure_bin_replaces_poisoned_gzip_cache(tmp_path, monkeypatch):
+    """缓存里是 gzip 数据（旧 bug 写入）时不能复用，必须重新下载。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    cached = tmp_path / "bin" / "mihomo"
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(b"\x1f\x8b" + b"garbage")
+    os.chmod(cached, 0o755)
+    payload = b"\x7fELF" + b"\x00" * 64
+    assets = [{"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/primary"}]
+    _fake_download(monkeypatch, assets, payload)
+    result = ensure_mihomo_bin()
+    assert result.read_bytes() == payload  # 重新下载并替换坏缓存
 
 
 def test_controller_start_ready(tmp_path, monkeypatch):

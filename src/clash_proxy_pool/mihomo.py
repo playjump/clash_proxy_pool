@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
 import platform
@@ -100,9 +101,22 @@ _RELEASE_ASSET_PREFIX = {
 
 _READY_POLL_INTERVAL = 0.05
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _is_gzip(path: Path) -> bool:
+    """True if the file still starts with gzip magic (an undecoded download)."""
+    with open(path, "rb") as f:
+        return f.read(2) == _GZIP_MAGIC
+
 
 def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
-    """Return a usable mihomo binary path: explicit path, cached copy, or fresh download."""
+    """Return a usable mihomo binary: explicit path, cached copy, or fresh download.
+
+    GitHub Releases 的二进制 asset 名为 '<prefix>-<tag>.gz' 且为 gzip 压缩；
+    下载后必须解压再缓存。缓存副本若仍是 gzip 数据（早期 bug 写入）视为无效，
+    重新下载，避免坏缓存被永久复用。
+    """
     if explicit is not None:
         if not explicit.exists():
             raise MihomoError(f"mihomo binary not found: {explicit}")
@@ -113,21 +127,33 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
         raise MihomoError(f"unsupported platform: {key} (linux/amd64, linux/arm64, darwin/amd64, darwin/arm64)")
     bin_dir = CACHE_DIR / "bin"
     bin_path = bin_dir / "mihomo"
-    if bin_path.exists() and os.access(bin_path, os.X_OK):
+    if bin_path.exists() and os.access(bin_path, os.X_OK) and not _is_gzip(bin_path):
         return bin_path
     bin_dir.mkdir(parents=True, exist_ok=True)
     api = requests.get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", timeout=15)
     api.raise_for_status()
     release = api.json()
-    asset = next(a for a in release["assets"] if a["name"].startswith(asset_prefix))
-    tmp = bin_dir / f".mihomo-{release['tag_name']}.tmp"
+    tag = release["tag_name"]
+    asset_name = f"{asset_prefix}-{tag}.gz"  # 精确匹配，避开 -compatible/-go1xx/.deb 等变体
+    try:
+        asset = next(a for a in release["assets"] if a["name"] == asset_name)
+    except StopIteration:
+        names = ", ".join(a["name"] for a in release["assets"])
+        raise MihomoError(f"asset {asset_name} not found in release {tag}; available: {names}")
+    tmp = bin_dir / f".mihomo-{tag}.tmp"
     with requests.get(asset["browser_download_url"], stream=True, timeout=60) as r:
         r.raise_for_status()
         with open(tmp, "wb") as f:
             shutil.copyfileobj(r.raw, f)
+    try:
+        payload = gzip.decompress(tmp.read_bytes())
+    except gzip.BadGzipFile:
+        tmp.unlink(missing_ok=True)
+        raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
+    tmp.write_bytes(payload)
     tmp.chmod(0o755)
     os.replace(tmp, bin_path)
-    logger.info("downloaded mihomo %s to %s", release["tag_name"], bin_path)
+    logger.info("downloaded mihomo %s to %s", tag, bin_path)
     return bin_path
 
 
