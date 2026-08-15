@@ -4,7 +4,7 @@
 
 **Goal:** 实现基于单 mihomo 实例多 mixed-inbound 的 Python IP 代理池库，支持多订阅、独占/共享获取、归还计数，可 pip 安装。
 
-**Architecture:** 单 mihomo 子进程 + N 个 mixed inbound 端口（`INBOUND-PORT` 规则固定绑定 N 个订阅节点）；`ProxyPool` 门面组合 `SubscriptionFetcher`（拉订阅）→ `build_mihomo_plan`（生成配置+ProxyInfo）→ `MihomoController`（进程生命周期）→ `PoolManager`（线程安全状态机）。所有状态在库进程内，同步 API。
+**Architecture:** 单 mihomo 子进程 + N 个 mixed 监听端口（`listeners` 数组，每端口经 `proxy` 字段（SpecialProxy）钉扎一个订阅节点）；`ProxyPool` 门面组合 `SubscriptionFetcher`（拉订阅）→ `build_mihomo_plan`（生成配置+ProxyInfo）→ `MihomoController`（进程生命周期）→ `PoolManager`（线程安全状态机）。所有状态在库进程内，同步 API。
 
 **Tech Stack:** Python ≥ 3.11, uv, pytest, pyyaml, requests
 
@@ -575,17 +575,13 @@ def test_plan_config_shape():
     cfg = plan.config
     assert cfg["mode"] == "rule"
     assert cfg["allow-lan"] is False
-    assert cfg["inbound"] == [
-        {"port": 7891, "listen": "127.0.0.1", "type": "mixed"},
-        {"port": 7892, "listen": "127.0.0.1", "type": "mixed"},
+    assert cfg["listeners"] == [
+        {"name": "0-Japan_Tokyo_1", "type": "mixed", "port": 7891, "listen": "127.0.0.1", "proxy": "0-Japan_Tokyo_1"},
+        {"name": "0-US-1", "type": "mixed", "port": 7892, "listen": "127.0.0.1", "proxy": "0-US-1"},
     ]
     assert cfg["proxies"][0]["name"] == "0-Japan_Tokyo_1"
     assert cfg["proxies"][0]["server"] == "1.1.1.1"  # 原始字段透传
-    assert cfg["rules"] == [
-        "INBOUND-PORT,7891,0-Japan_Tokyo_1",
-        "INBOUND-PORT,7892,0-US-1",
-        "MATCH,DIRECT",
-    ]
+    assert cfg["rules"] == ["MATCH,DIRECT"]
 
 
 def test_plan_dedup_names_across_subscriptions():
@@ -597,7 +593,7 @@ def test_plan_dedup_names_across_subscriptions():
 def test_plan_empty_selection():
     plan = build_mihomo_plan(subs([NODE_A]), "127.0.0.1", 7891, max_ips=0)
     assert plan.proxies == []
-    assert plan.config["inbound"] == []
+    assert plan.config["listeners"] == []
     assert plan.config["rules"] == ["MATCH,DIRECT"]
 
 
@@ -663,8 +659,7 @@ def build_mihomo_plan(
             break
 
     proxies: list[ProxyInfo] = []
-    inbounds: list[dict] = []
-    rules: list[str] = []
+    listeners: list[dict] = []
     ports: list[int] = []
     for i, (unique_name, raw) in enumerate(selected):
         port = port_start + i
@@ -678,22 +673,24 @@ def build_mihomo_plan(
                 url=f"http://{address}",
             )
         )
-        inbounds.append({"port": port, "listen": host, "type": "mixed"})
-        rules.append(f"INBOUND-PORT,{port},{unique_name}")
+        listeners.append(
+            {"name": unique_name, "type": "mixed", "port": port, "listen": host, "proxy": unique_name}
+        )
 
-    rules.append("MATCH,DIRECT")
     config = {
         "mode": "rule",
         "log-level": "warning",
         "allow-lan": False,
-        "inbound": inbounds,
+        "listeners": listeners,
         "proxies": [{**raw, "name": unique_name} for unique_name, raw in selected],
-        "rules": rules,
+        "rules": ["MATCH,DIRECT"],
     }
     return MihomoPlan(config=config, proxies=proxies, ports=ports, host=host)
 ```
 
 注意：`{**raw, "name": unique_name}` —— **必须**把 `name` 放在展开之后，否则 raw 里的原名会覆盖唯一名。
+
+**schema 勘误（2026-08-15 最终审查实证，已对照 MetaCubeX/mihomo Meta 分支源码 + 真实二进制 `mihomo -t` 验证）**：原蓝图使用 `inbound` 键与 `INBOUND-PORT` 规则，两者在 mihomo 中均不存在——监听器数组键是 `listeners`，且每个 listener **必须**带唯一 `name`（mihomo 按 name 键控，重名解析失败）；`INBOUND-PORT` 不是规则类型（会整份配置解析失败，mihomo 启动即退）。正确做法：每 listener 加 `"proxy": <唯一节点名>` 字段（mihomo `SpecialProxy`，语义为"该端口流量直接路由到指定节点"），rules 只留 `MATCH,DIRECT` 兜底。上列测试与实现已按修正后 schema 更新。
 
 - [ ] **Step 4: 运行确认通过**
 
@@ -969,9 +966,11 @@ from clash_proxy_pool.mihomo import CACHE_DIR, MihomoController, ensure_mihomo_b
 def make_controller(tmp_path: Path, ports=(7891,)) -> MihomoController:
     plan_config = {
         "mode": "rule",
-        "inbound": [{"port": p, "listen": "127.0.0.1", "type": "mixed"} for p in ports],
+        "listeners": [
+            {"name": "0-A", "type": "mixed", "port": p, "listen": "127.0.0.1", "proxy": "0-A"} for p in ports
+        ],
         "proxies": [{"name": "0-A", "type": "ss", "server": "1.1.1.1", "port": 8388}],
-        "rules": [f"INBOUND-PORT,{ports[0]},0-A", "MATCH,DIRECT"],
+        "rules": ["MATCH,DIRECT"],
     }
     return MihomoController.create(
         plan=type("P", (), {"config": plan_config, "ports": list(ports), "host": "127.0.0.1"})(),
@@ -1145,7 +1144,7 @@ def test_controller_stop_terminates_then_kills(tmp_path, monkeypatch):
 def test_controller_config_written(tmp_path):
     ctrl = make_controller(tmp_path)
     cfg = (tmp_path / "pools" / "test-pool" / "config.yaml").read_text()
-    assert "INBOUND-PORT,7891,0-A" in cfg
+    assert "proxy: 0-A" in cfg
 ```
 
 注意 FakeProc 的 `returncode` 应是**属性**不是方法（`Popen.returncode` 是属性）；`_port_open` 返回 `False` 时 `start(timeout=0.5)` 会在 0.5s 后抛错——为了测试不慢，把 `start` 的 sleep 间隔设为 0.05s（见 Step 3）。以上测试若细节不符以"能正确验证行为"为准微调。
@@ -1159,6 +1158,7 @@ Expected: FAIL — `AttributeError: module 'clash_proxy_pool.mihomo' has no attr
 
 ```python
 import gzip
+import zlib
 import logging
 import os
 import platform
@@ -1229,7 +1229,7 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
             shutil.copyfileobj(r.raw, f)
     try:
         payload = gzip.decompress(tmp.read_bytes())
-    except gzip.BadGzipFile:
+    except (gzip.BadGzipFile, EOFError, zlib.error):
         tmp.unlink(missing_ok=True)
         raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
     tmp.write_bytes(payload)
@@ -1237,6 +1237,9 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
     os.replace(tmp, bin_path)
     logger.info("downloaded mihomo %s to %s", tag, bin_path)
     return bin_path
+```
+
+**勘误（2026-08-15 最终审查）**：上列蓝图的 API 请求段与下载段需整体包一层 `except Exception → MihomoError(...)`（附手动下载地址与 `mihomo_bin` 参数提示，`raise ... from exc`），否则 `ConnectionError`/`Timeout`/`HTTPError`/`JSONDecodeError` 会裸穿出 `ProxyPool.__init__` 与 CLI（CLI 只捕获 `ProxyPoolError`）。具体 handler 用 `except MihomoError: raise` 保序放在最前；下载段通用 handler 内清理半写 tmp。另：config.yaml 写入后 `chmod 0o600`、workdir `chmod 0o700`（含订阅凭据）。
 
 
 class MihomoController:
@@ -1852,7 +1855,7 @@ clash-proxy-pool --url https://example.com/sub --max-ips 10
 
 ## 设计
 
-单 mihomo 实例，每个代理一个 mixed 端口（HTTP+SOCKS5），`INBOUND-PORT` 规则绑定固定节点。详见 `docs/superpowers/specs/2026-08-15-clash-proxy-pool-design.md`。
+单 mihomo 实例，每个代理一个 mixed 端口（HTTP+SOCKS5），`listeners` 的 `proxy` 字段钉扎固定节点。详见 `docs/superpowers/specs/2026-08-15-clash-proxy-pool-design.md`。
 
 ## 开发
 

@@ -15,7 +15,7 @@
 
 | 决策点 | 结论 |
 |---|---|
-| 多节点机制 | 单 mihomo 实例 + N 个 mixed inbound（每端口固定绑一个节点，`INBOUND-PORT` 规则路由） |
+| 多节点机制 | 单 mihomo 实例 + N 个 mixed 监听端口（`listeners` 数组，每端口经 `proxy` 字段（SpecialProxy）钉扎一个节点） |
 | 依赖管理 | uv（pyproject.toml + 虚拟环境 + uv.lock） |
 | 调用形态 | 纯 Python 库，进程内管理 mihomo 子进程；附轻量 CLI 供验证 |
 | 代理协议 | mixed（同一端口同时支持 HTTP 和 SOCKS5）；返回 `http://127.0.0.1:<port>` |
@@ -141,23 +141,25 @@ pool.close()                        # 停止 mihomo、释放资源
 mode: rule
 log-level: warning
 allow-lan: false
-inbound:
-  - port: 7891
-    listen: 127.0.0.1
+listeners:
+  - name: 0-节点A
     type: mixed
-  - port: 7892
+    port: 7891
+    listen: 127.0.0.1
+    proxy: 0-节点A    # SpecialProxy：该端口流量直接路由到指定节点
+  - name: 0-节点B
+    type: mixed
+    port: 7892
     # ...
 proxies:
-  - {name: 节点A, type: ss, server: ..., port: ..., ...}  # 订阅节点原样透传，取前 N 个
+  - {name: 0-节点A, type: ss, server: ..., port: ..., ...}  # 订阅节点原样透传，取前 N 个
 rules:
-  - INBOUND-PORT,7891,节点A
-  - INBOUND-PORT,7892,节点B
-  - MATCH,DIRECT
+  - MATCH,DIRECT    # 兜底；listener 的 proxy 钉扎优先于规则
 ```
 
-- 节点在配置中统一重命名为唯一名 `<订阅序号>-<原始节点名>`（重名时追加数字后缀），保证与 inbound 规则一一对应；`ProxyInfo.name` 保留订阅中的原始节点名，`proxy_id` 即配置中的唯一节点名。
+- 节点在配置中统一重命名为唯一名 `<订阅序号>-<原始节点名>`（重名时追加数字后缀），保证与 listener 一一对应；`ProxyInfo.name` 保留订阅中的原始节点名，`proxy_id` 即配置中的唯一节点名。
 - 配置写入 `~/.cache/clash-proxy-pool/<pool-id>/config.yaml`（pool-id 按时间戳生成），便于排查。
-- 实施阶段对照 mihomo 文档核实 `inbound` 数组与 `INBOUND-PORT` 规则的确切 schema（mihomo ≥ 1.18）。
+- schema 已对照 MetaCubeX/mihomo Meta 分支源码核实（2026-08-15，mihomo ≥ 1.18）：监听器数组键为 `listeners`，每个 listener 必须带唯一 `name`（mihomo 按 name 键控、重名解析失败）；`INBOUND-PORT` 规则类型不存在（近似语义为 `IN-PORT`，匹配入站端口）。采用每 listener 的 `proxy` 字段（`SpecialProxy`）钉扎节点，rules 仅保留 `MATCH,DIRECT` 兜底。
 
 ### 进程生命周期
 
