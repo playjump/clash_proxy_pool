@@ -6,13 +6,13 @@
 
 **Architecture:** 单 mihomo 子进程 + N 个 mixed 监听端口（`listeners` 数组，每端口经 `proxy` 字段（SpecialProxy）钉扎一个订阅节点）；`ProxyPool` 门面组合 `SubscriptionFetcher`（拉订阅）→ `build_mihomo_plan`（生成配置+ProxyInfo）→ `MihomoController`（进程生命周期）→ `PoolManager`（线程安全状态机）。所有状态在库进程内，同步 API。
 
-**Tech Stack:** Python ≥ 3.11, uv, pytest, pyyaml, requests
+**Tech Stack:** Python ≥ 3.10, uv, pytest, pyyaml, requests
 
 **规格文档:** `docs/superpowers/specs/2026-08-15-clash-proxy-pool-design.md`
 
 ## Global Constraints
 
-- 依赖最小化：仅 `pyyaml>=6.0`、`requests>=2.31`；`requires-python = ">=3.11"`
+- 依赖最小化：仅 `pyyaml>=6.0`、`requests>=2.31`；`requires-python = ">=3.10"`（2026-08-15 放宽，实测 3.10 全量绿 / 3.9 库可导入但 dev 的 pytest 9.1.1 要求 ≥3.10）
 - 依赖与虚拟环境一律用 uv 管理（`uv sync` / `uv run pytest`），src 布局
 - 同步 acquire 无可用时**返回 `None`**，不抛异常
 - `release()` 幂等：对已 available 的代理是 no-op（不重复计数）；对未知 id 也是 no-op；每次有效归还 `usage_count += 1`
@@ -77,7 +77,7 @@ name = "clash-proxy-pool"
 version = "0.1.0"
 description = "Mihomo-based multi-node IP proxy pool for crawlers"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "pyyaml>=6.0",
     "requests>=2.31",

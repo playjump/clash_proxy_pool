@@ -204,7 +204,7 @@ rules:
 
 ```
 clash-proxy-pool/
-├── pyproject.toml        # deps: pyyaml, requests（最小化）；requires-python >= 3.11
+├── pyproject.toml        # deps: pyyaml, requests（最小化）；requires-python >= 3.10
 ├── uv.lock
 ├── README.md
 ├── src/clash_proxy_pool/
