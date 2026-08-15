@@ -10,6 +10,7 @@ import shutil
 import socket
 import subprocess
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,8 +59,7 @@ def build_mihomo_plan(
             break
 
     proxies: list[ProxyInfo] = []
-    inbounds: list[dict] = []
-    rules: list[str] = []
+    listeners: list[dict] = []
     ports: list[int] = []
     for i, (unique_name, raw) in enumerate(selected):
         port = port_start + i
@@ -73,17 +73,26 @@ def build_mihomo_plan(
                 url=f"http://{address}",
             )
         )
-        inbounds.append({"port": port, "listen": host, "type": "mixed"})
-        rules.append(f"INBOUND-PORT,{port},{unique_name}")
+        # mihomo 的 listeners 按 name 索引（重名即 parse 失败），listener 的
+        # proxy 字段（SpecialProxy）把该入口流量直连指定节点；因此 listener 名
+        # 与节点名复用 unique_node_name 的输出，不再需要 INBOUND-PORT 规则。
+        listeners.append(
+            {
+                "name": unique_name,
+                "type": "mixed",
+                "port": port,
+                "listen": host,
+                "proxy": unique_name,
+            }
+        )
 
-    rules.append("MATCH,DIRECT")
     config = {
         "mode": "rule",
         "log-level": "warning",
         "allow-lan": False,
-        "inbound": inbounds,
+        "listeners": listeners,
         "proxies": [{**raw, "name": unique_name} for unique_name, raw in selected],
-        "rules": rules,
+        "rules": ["MATCH,DIRECT"],
     }
     return MihomoPlan(config=config, proxies=proxies, ports=ports, host=host)
 
@@ -130,9 +139,18 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
     if bin_path.exists() and os.access(bin_path, os.X_OK) and not _is_gzip(bin_path):
         return bin_path
     bin_dir.mkdir(parents=True, exist_ok=True)
-    api = requests.get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", timeout=15)
-    api.raise_for_status()
-    release = api.json()
+    # 网络失败 / GitHub API 错误 / 非 JSON 响应必须包装成 MihomoError，
+    # 提示手动下载并可用 mihomo_bin 参数指定，否则会裸抛到 CLI 的 traceback。
+    try:
+        api = requests.get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", timeout=15)
+        api.raise_for_status()
+        release = api.json()
+    except Exception as exc:
+        raise MihomoError(
+            f"failed to fetch the latest mihomo release from GitHub: {exc}; "
+            "download the binary manually from https://github.com/MetaCubeX/mihomo/releases "
+            "and pass its path via the mihomo_bin parameter"
+        ) from exc
     tag = release["tag_name"]
     asset_name = f"{asset_prefix}-{tag}.gz"  # 精确匹配，避开 -compatible/-go1xx/.deb 等变体
     try:
@@ -141,16 +159,27 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
         names = ", ".join(a["name"] for a in release["assets"])
         raise MihomoError(f"asset {asset_name} not found in release {tag}; available: {names}")
     tmp = bin_dir / f".mihomo-{tag}.tmp"
-    with requests.get(asset["browser_download_url"], stream=True, timeout=60) as r:
-        r.raise_for_status()
-        with open(tmp, "wb") as f:
-            shutil.copyfileobj(r.raw, f)
     try:
-        payload = gzip.decompress(tmp.read_bytes())
-    except (gzip.BadGzipFile, EOFError):
+        with requests.get(asset["browser_download_url"], stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as f:
+                shutil.copyfileobj(r.raw, f)
+        try:
+            # 中途损坏但魔数完好会抛 zlib.error（而非 BadGzipFile/EOFError），一并处理
+            payload = gzip.decompress(tmp.read_bytes())
+        except (gzip.BadGzipFile, EOFError, zlib.error):
+            tmp.unlink(missing_ok=True)
+            raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
+        tmp.write_bytes(payload)
+    except MihomoError:
+        raise
+    except Exception as exc:  # 下载阶段的网络失败等：包装并清理半成品 tmp
         tmp.unlink(missing_ok=True)
-        raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
-    tmp.write_bytes(payload)
+        raise MihomoError(
+            f"failed to download mihomo {tag}: {exc}; "
+            "download the binary manually from https://github.com/MetaCubeX/mihomo/releases "
+            "and pass its path via the mihomo_bin parameter"
+        ) from exc
     tmp.chmod(0o755)
     os.replace(tmp, bin_path)
     logger.info("downloaded mihomo %s to %s", tag, bin_path)
@@ -173,9 +202,10 @@ class MihomoController:
     def create(cls, plan: "MihomoPlan", bin_path: Path, pool_id: str) -> "MihomoController":
         work_dir = CACHE_DIR / "pools" / pool_id
         work_dir.mkdir(parents=True, exist_ok=True)
-        (work_dir / "config.yaml").write_text(
-            yaml.safe_dump(plan.config, allow_unicode=True), encoding="utf-8"
-        )
+        work_dir.chmod(0o700)  # mkdir 的 mode 会被 umask 屏蔽，需显式收紧
+        cfg_path = work_dir / "config.yaml"
+        cfg_path.write_text(yaml.safe_dump(plan.config, allow_unicode=True), encoding="utf-8")
+        cfg_path.chmod(0o600)  # 订阅含密码/UUID/密钥，仅属主可读
         return cls(work_dir, plan.config, plan.host, plan.ports, bin_path)
 
     def start(self, timeout: float = 30.0) -> None:

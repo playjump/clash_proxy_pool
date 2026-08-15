@@ -31,18 +31,30 @@ def test_plan_config_shape():
     plan = build_mihomo_plan(subs([NODE_A, NODE_B]), "127.0.0.1", 7891, max_ips=10)
     cfg = plan.config
     assert cfg["mode"] == "rule"
+    assert cfg["log-level"] == "warning"
     assert cfg["allow-lan"] is False
-    assert cfg["inbound"] == [
-        {"port": 7891, "listen": "127.0.0.1", "type": "mixed"},
-        {"port": 7892, "listen": "127.0.0.1", "type": "mixed"},
+    # mihomo 的真实 schema：listeners 按 name 索引，每个 listener 用 proxy 字段
+    # 直连固定节点（SpecialProxy）；不存在 "inbound" 键，也没有 INBOUND-PORT 规则。
+    assert "inbound" not in cfg
+    assert cfg["listeners"] == [
+        {
+            "name": "0-Japan_Tokyo_1",
+            "type": "mixed",
+            "port": 7891,
+            "listen": "127.0.0.1",
+            "proxy": "0-Japan_Tokyo_1",
+        },
+        {
+            "name": "0-US-1",
+            "type": "mixed",
+            "port": 7892,
+            "listen": "127.0.0.1",
+            "proxy": "0-US-1",
+        },
     ]
     assert cfg["proxies"][0]["name"] == "0-Japan_Tokyo_1"
     assert cfg["proxies"][0]["server"] == "1.1.1.1"  # 原始字段透传
-    assert cfg["rules"] == [
-        "INBOUND-PORT,7891,0-Japan_Tokyo_1",
-        "INBOUND-PORT,7892,0-US-1",
-        "MATCH,DIRECT",
-    ]
+    assert cfg["rules"] == ["MATCH,DIRECT"]
 
 
 def test_plan_dedup_names_across_subscriptions():
@@ -54,7 +66,7 @@ def test_plan_dedup_names_across_subscriptions():
 def test_plan_empty_selection():
     plan = build_mihomo_plan(subs([NODE_A]), "127.0.0.1", 7891, max_ips=0)
     assert plan.proxies == []
-    assert plan.config["inbound"] == []
+    assert plan.config["listeners"] == []
     assert plan.config["rules"] == ["MATCH,DIRECT"]
 
 

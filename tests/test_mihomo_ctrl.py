@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import requests
 
 from clash_proxy_pool.config import MihomoError
 from clash_proxy_pool.mihomo import CACHE_DIR, MihomoController, ensure_mihomo_bin
@@ -19,9 +20,12 @@ def _isolate_cache(tmp_path, monkeypatch):
 def make_controller(tmp_path: Path, ports=(7891,)) -> MihomoController:
     plan_config = {
         "mode": "rule",
-        "inbound": [{"port": p, "listen": "127.0.0.1", "type": "mixed"} for p in ports],
+        "listeners": [
+            {"name": f"0-A-{i}", "type": "mixed", "port": p, "listen": "127.0.0.1", "proxy": "0-A"}
+            for i, p in enumerate(ports)
+        ],
         "proxies": [{"name": "0-A", "type": "ss", "server": "1.1.1.1", "port": 8388}],
-        "rules": [f"INBOUND-PORT,{ports[0]},0-A", "MATCH,DIRECT"],
+        "rules": ["MATCH,DIRECT"],
     }
     return MihomoController.create(
         plan=type("P", (), {"config": plan_config, "ports": list(ports), "host": "127.0.0.1"})(),
@@ -202,4 +206,139 @@ def test_controller_stop_terminates_then_kills(tmp_path, monkeypatch):
 def test_controller_config_written(tmp_path):
     ctrl = make_controller(tmp_path)
     cfg = (tmp_path / "pools" / "test-pool" / "config.yaml").read_text()
-    assert "INBOUND-PORT,7891,0-A" in cfg
+    assert "listeners:" in cfg
+    assert "proxy: 0-A" in cfg
+    assert "MATCH,DIRECT" in cfg
+    assert "INBOUND-PORT" not in cfg
+
+
+def test_controller_config_and_workdir_permissions(tmp_path):
+    """订阅含密码/UUID 等机密：config.yaml 必须 0600，pool 工作目录 0700。"""
+    make_controller(tmp_path)
+    work_dir = tmp_path / "pools" / "test-pool"
+    assert (work_dir.stat().st_mode & 0o777) == 0o700
+    assert ((work_dir / "config.yaml").stat().st_mode & 0o777) == 0o600
+
+
+def test_ensure_bin_api_connection_error_wrapped(tmp_path, monkeypatch):
+    """首用路径的网络失败必须包装成 MihomoError（提示手动下载 + mihomo_bin），不能裸抛。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+
+    def boom(*a, **k):
+        raise requests.ConnectionError("no route to host")
+
+    monkeypatch.setattr("requests.get", boom)
+    with pytest.raises(MihomoError, match="mihomo_bin"):
+        ensure_mihomo_bin()
+
+
+def test_ensure_bin_api_http_error_wrapped(tmp_path, monkeypatch):
+    """GitHub API 返回错误状态（如未认证限流 403）→ HTTPError 必须包装成 MihomoError。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+
+    class FakeResp:
+        def raise_for_status(self):
+            raise requests.HTTPError("403 rate limit")
+
+    monkeypatch.setattr("requests.get", lambda *a, **k: FakeResp())
+    with pytest.raises(MihomoError, match="mihomo_bin"):
+        ensure_mihomo_bin()
+
+
+def test_ensure_bin_api_non_json_response_wrapped(tmp_path, monkeypatch):
+    """API 返回非 JSON（如 HTML 限流页）→ JSONDecodeError 必须包装成 MihomoError。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            raise requests.exceptions.JSONDecodeError("Expecting value", "doc", 0)
+
+    monkeypatch.setattr("requests.get", lambda *a, **k: FakeResp())
+    with pytest.raises(MihomoError, match="mihomo_bin"):
+        ensure_mihomo_bin()
+
+
+def test_ensure_bin_download_error_wrapped_and_tmp_cleaned(tmp_path, monkeypatch):
+    """下载阶段网络失败 → 包装成 MihomoError 且不留半成品 tmp 文件。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+
+    class FakeResp:
+        def __init__(self, url):
+            self.url = url
+
+        def raise_for_status(self):
+            if "releases/latest" not in self.url:
+                raise requests.ConnectionError("download aborted")
+
+        def json(self):
+            return {
+                "tag_name": "v1.19.29",
+                "assets": [
+                    {"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/asset"}
+                ],
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def raw(self):
+            raise AssertionError("copyfileobj must not be reached")
+
+    monkeypatch.setattr("requests.get", lambda url, **kw: FakeResp(url))
+    with pytest.raises(MihomoError, match="mihomo_bin"):
+        ensure_mihomo_bin()
+    assert not (tmp_path / "bin" / ".mihomo-v1.19.29.tmp").exists()
+
+
+def test_ensure_bin_mid_stream_gzip_corruption_reports_invalid(tmp_path, monkeypatch):
+    """gzip 魔数完好但 deflate 流中途损坏（zlib.error）→ 报 'not a valid gzip' 而非裸抛。"""
+    import gzip
+    import io
+
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    good = gzip.compress(b"x" * 1000)
+    corrupt = good[:10] + b"\x00garbage-not-deflate-data" + good[-8:]  # 保留魔数，破坏数据流
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "tag_name": "v1.19.29",
+                "assets": [
+                    {"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/asset"}
+                ],
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def raw(self):
+            return io.BytesIO(corrupt)
+
+    monkeypatch.setattr("requests.get", lambda url, **kw: FakeResp())
+    with pytest.raises(MihomoError, match="not a valid gzip"):
+        ensure_mihomo_bin()
+    assert not (tmp_path / "bin" / ".mihomo-v1.19.29.tmp").exists()

@@ -54,7 +54,7 @@ clash-proxy-pool --url https://example.com/sub --max-ips 10
 
 ## 设计
 
-单 mihomo 实例，每个代理一个 mixed 端口（HTTP+SOCKS5），`INBOUND-PORT` 规则绑定固定节点。详见 `docs/superpowers/specs/2026-08-15-clash-proxy-pool-design.md`。
+单 mihomo 实例，每个代理一个 mixed 端口（HTTP+SOCKS5），每个 listener 用 `proxy` 字段（SpecialProxy）绑定固定节点，`MATCH,DIRECT` 兜底。详见 `docs/superpowers/specs/2026-08-15-clash-proxy-pool-design.md`。
 
 ## 开发
 
