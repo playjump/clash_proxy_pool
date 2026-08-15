@@ -1013,19 +1013,85 @@ def test_ensure_bin_explicit_valid(tmp_path):
 
 
 def test_ensure_bin_cached_reused(tmp_path, monkeypatch):
-    cached = CACHE_DIR / "bin" / "mihomo"
+    cached = tmp_path / "bin" / "mihomo"
     monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
     monkeypatch.setattr("platform.system", lambda: "Linux")
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setattr("os.access", lambda p, m: True)
     cached.parent.mkdir(parents=True, exist_ok=True)
-    cached.touch()
+    cached.write_bytes(b"\x7fELFfake-binary")  # 非 gzip，通过缓存有效性检查
 
     def boom(*a, **k):
         raise AssertionError("must not hit the network when cached")
 
     monkeypatch.setattr("requests.get", boom)
     assert ensure_mihomo_bin() == cached
+
+
+def _fake_download(monkeypatch, assets, payload):
+    """Install a requests.get mock serving the GitHub API and a gz asset."""
+    import gzip
+    import io
+
+    seen: list[str] = []
+
+    class FakeResp:
+        def __init__(self, url):
+            self.url = url
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"tag_name": "v1.19.29", "assets": assets}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def raw(self):
+            return io.BytesIO(gzip.compress(payload))
+
+    monkeypatch.setattr("requests.get", lambda url, **kw: (seen.append(url), FakeResp(url))[1])
+    return seen
+
+
+def test_ensure_bin_downloads_decompresses_and_selects_exact_asset(tmp_path, monkeypatch):
+    """精确匹配 '<prefix>-<tag>.gz'：不能选中 -compatible / -go1xx / .deb 等变体，且需解压。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    payload = b"\x7fELF" + b"\x00" * 64
+    assets = [
+        {"name": "mihomo-linux-amd64-compatible-v1.19.29.gz", "browser_download_url": "https://x/compatible"},
+        {"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/primary"},
+        {"name": "mihomo-linux-amd64-v1.19.29.deb", "browser_download_url": "https://x/deb"},
+    ]
+    seen = _fake_download(monkeypatch, assets, payload)
+    result = ensure_mihomo_bin()
+    assert result == tmp_path / "bin" / "mihomo"
+    assert result.read_bytes() == payload  # 已解压
+    assert os.access(result, os.X_OK)
+    assert seen[1] == "https://x/primary"  # 精确命中主 asset，未误选变体
+
+
+def test_ensure_bin_replaces_poisoned_gzip_cache(tmp_path, monkeypatch):
+    """缓存里是 gzip 数据（旧 bug 写入）时不能复用，必须重新下载。"""
+    monkeypatch.setattr("clash_proxy_pool.mihomo.CACHE_DIR", tmp_path)
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    cached = tmp_path / "bin" / "mihomo"
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(b"\x1f\x8b" + b"garbage")
+    os.chmod(cached, 0o755)
+    payload = b"\x7fELF" + b"\x00" * 64
+    assets = [{"name": "mihomo-linux-amd64-v1.19.29.gz", "browser_download_url": "https://x/primary"}]
+    _fake_download(monkeypatch, assets, payload)
+    result = ensure_mihomo_bin()
+    assert result.read_bytes() == payload  # 重新下载并替换坏缓存
 
 
 def test_ensure_bin_unsupported_platform(tmp_path, monkeypatch):
@@ -1092,6 +1158,7 @@ Expected: FAIL — `AttributeError: module 'clash_proxy_pool.mihomo' has no attr
 - [ ] **Step 3: 实现（追加到 mihomo.py）**
 
 ```python
+import gzip
 import logging
 import os
 import platform
@@ -1116,10 +1183,22 @@ _RELEASE_ASSET_PREFIX = {
 }
 
 _READY_POLL_INTERVAL = 0.05
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _is_gzip(path: Path) -> bool:
+    """True if the file still starts with gzip magic (an undecoded download)."""
+    with open(path, "rb") as f:
+        return f.read(2) == _GZIP_MAGIC
 
 
 def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
-    """Return a usable mihomo binary path: explicit path, cached copy, or fresh download."""
+    """Return a usable mihomo binary: explicit path, cached copy, or fresh download.
+
+    GitHub Releases 的二进制 asset 名为 '<prefix>-<tag>.gz' 且为 gzip 压缩；
+    下载后必须解压再缓存。缓存副本若仍是 gzip 数据（早期 bug 写入）视为无效，
+    重新下载，避免坏缓存被永久复用。
+    """
     if explicit is not None:
         if not explicit.exists():
             raise MihomoError(f"mihomo binary not found: {explicit}")
@@ -1130,21 +1209,33 @@ def ensure_mihomo_bin(explicit: Path | None = None) -> Path:
         raise MihomoError(f"unsupported platform: {key} (linux/amd64, linux/arm64, darwin/amd64, darwin/arm64)")
     bin_dir = CACHE_DIR / "bin"
     bin_path = bin_dir / "mihomo"
-    if bin_path.exists() and os.access(bin_path, os.X_OK):
+    if bin_path.exists() and os.access(bin_path, os.X_OK) and not _is_gzip(bin_path):
         return bin_path
     bin_dir.mkdir(parents=True, exist_ok=True)
     api = requests.get("https://api.github.com/repos/MetaCubeX/mihomo/releases/latest", timeout=15)
     api.raise_for_status()
     release = api.json()
-    asset = next(a for a in release["assets"] if a["name"].startswith(asset_prefix))
-    tmp = bin_dir / f".mihomo-{release['tag_name']}.tmp"
+    tag = release["tag_name"]
+    asset_name = f"{asset_prefix}-{tag}.gz"  # 精确匹配，避开 -compatible/-go1xx/.deb 等变体
+    try:
+        asset = next(a for a in release["assets"] if a["name"] == asset_name)
+    except StopIteration:
+        names = ", ".join(a["name"] for a in release["assets"])
+        raise MihomoError(f"asset {asset_name} not found in release {tag}; available: {names}")
+    tmp = bin_dir / f".mihomo-{tag}.tmp"
     with requests.get(asset["browser_download_url"], stream=True, timeout=60) as r:
         r.raise_for_status()
         with open(tmp, "wb") as f:
             shutil.copyfileobj(r.raw, f)
+    try:
+        payload = gzip.decompress(tmp.read_bytes())
+    except gzip.BadGzipFile:
+        tmp.unlink(missing_ok=True)
+        raise MihomoError(f"downloaded asset {asset_name} is not a valid gzip file")
+    tmp.write_bytes(payload)
     tmp.chmod(0o755)
     os.replace(tmp, bin_path)
-    logger.info("downloaded mihomo %s to %s", release["tag_name"], bin_path)
+    logger.info("downloaded mihomo %s to %s", tag, bin_path)
     return bin_path
 
 
@@ -1227,7 +1318,7 @@ class MihomoController:
 - [ ] **Step 4: 运行确认通过**
 
 Run: `uv run pytest tests/test_mihomo_ctrl.py -q`
-Expected: PASS (9 passed)
+Expected: PASS (11 passed)
 
 - [ ] **Step 5: Commit**
 
