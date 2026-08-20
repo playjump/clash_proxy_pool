@@ -35,6 +35,19 @@ def test_pool_end_to_end():
 
 
 @pytest.mark.skipif(not SUB_URL, reason="CLASH_PROXY_POOL_SUB_URL not set")
+def test_pool_probe_real_ip():
+    import ipaddress
+
+    with ProxyPool(PoolConfig(sub_urls=[SUB_URL], max_ips=2), probe_real_ip=True) as pool:
+        assert pool.real_ips_ready.wait(120)  # 2 节点 × 4 服务 × 10s 上限，并行探测留足余量
+        ips = [p.real_ip for p in pool.list_proxies()]
+        assert any(ips)  # 订阅是真实可用的，至少一个节点探测成功
+        for ip in ips:
+            if ip is not None:
+                ipaddress.ip_address(ip)  # 成功的探测结果必须是合法 IP
+
+
+@pytest.mark.skipif(not SUB_URL, reason="CLASH_PROXY_POOL_SUB_URL not set")
 def test_pool_exclusive_exhaustion():
     with ProxyPool(PoolConfig(sub_urls=[SUB_URL], max_ips=2)) as pool:
         first = pool.acquire()

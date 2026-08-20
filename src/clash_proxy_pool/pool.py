@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .config import (
@@ -19,6 +21,7 @@ from .config import (
 from .fetcher import FetchedNode, SubscriptionFetcher
 from .manager import PoolManager
 from .mihomo import MihomoController, build_mihomo_plan, ensure_mihomo_bin
+from .probe import probe_real_ip
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +44,12 @@ def _release_pool_slot(pool_id: str) -> None:
 class ProxyPool:
     """Thread-safe proxy pool backed by a single mihomo child process."""
 
-    def __init__(self, config: PoolConfig, fetcher: SubscriptionFetcher | None = None):
+    def __init__(
+        self,
+        config: PoolConfig,
+        fetcher: SubscriptionFetcher | None = None,
+        probe_real_ip: bool = False,
+    ):
         self._config = config
         self._closed = False
         self._pool_id = uuid.uuid4().hex[:8]
@@ -66,6 +74,14 @@ class ProxyPool:
             self._controller = MihomoController.create(plan, bin_path, self._pool_id)
             self._controller.start()
             self._manager = PoolManager(plan.proxies)
+            # 探测放后台线程：创建不阻塞，real_ips_ready 在全部完成（或未启用）时置位
+            self.real_ips_ready = threading.Event()
+            if probe_real_ip:
+                threading.Thread(
+                    target=self._probe_real_ips, daemon=True, name="real-ip-probe"
+                ).start()
+            else:
+                self.real_ips_ready.set()
         except BaseException:
             _release_pool_slot(self._pool_id)
             raise
@@ -89,6 +105,34 @@ class ProxyPool:
         s = self._manager.stats()
         s.failed_subscriptions = self._failed_subs
         return s
+
+    async def wait_real_ips(self) -> None:
+        """Wait until every real-IP probe finished; returns once all are done."""
+        self._ensure_open()
+        await asyncio.to_thread(self.real_ips_ready.wait)
+
+    def _probe_real_ips(self) -> None:
+        """Background pass: probe every proxy's exit IP in parallel, then set the event."""
+        try:
+            proxies = self._manager.list_proxies()
+            if not proxies:
+                return
+            # ThreadPoolExecutor 线程为 daemon（3.9+），池关闭后不会卡解释器退出
+            with ThreadPoolExecutor(max_workers=len(proxies)) as ex:
+                futures = [ex.submit(probe_real_ip, p.url) for p in proxies]
+                for p, fut in zip(proxies, futures):
+                    try:
+                        ip = fut.result()
+                    except Exception as e:  # noqa: BLE001 - 探测失败绝不能影响池
+                        logger.warning("real-ip probe failed for %s: %s", p.proxy_id, e)
+                        continue
+                    if ip:
+                        self._manager.set_real_ip(p.proxy_id, ip)
+                    else:
+                        logger.warning("real-ip probe returned no IP for %s", p.proxy_id)
+        finally:
+            # 全部探测结束（无论成功与否）即置位；探测自带超时，事件必然触发
+            self.real_ips_ready.set()
 
     def is_alive(self) -> bool:
         return not self._closed and self._controller.is_alive()

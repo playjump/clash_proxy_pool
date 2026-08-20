@@ -52,6 +52,12 @@ class PoolManager:
             p.acquired_at = None
             p.usage_count += 1
 
+    def set_real_ip(self, proxy_id: str, ip: str) -> None:
+        with self._lock:
+            p = self._proxies.get(proxy_id)
+            if p is not None:
+                p.real_ip = ip
+
     def list_proxies(self) -> list[ProxyInfo]:
         with self._lock:
             return [replace(p) for p in self._proxies.values()]

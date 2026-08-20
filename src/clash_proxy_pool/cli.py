@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--listen-host", default="127.0.0.1")
     parser.add_argument("--port-start", type=int, default=7891)
     parser.add_argument("--mihomo-bin", default=None, help="path to a mihomo binary (default: auto-download)")
+    parser.add_argument("--probe-ip", action="store_true", help="probe each proxy's real exit IP on start")
     args = parser.parse_args(argv)
 
     config = PoolConfig(
@@ -36,14 +37,17 @@ def main(argv: list[str] | None = None) -> int:
         mihomo_bin=Path(args.mihomo_bin) if args.mihomo_bin else None,
     )
     try:
-        pool = ProxyPool(config)
+        pool = ProxyPool(config, probe_real_ip=args.probe_ip)
     except ProxyPoolError as e:
         print(f"failed to start pool: {e}", file=sys.stderr)
         return 1
 
+    if args.probe_ip:
+        pool.real_ips_ready.wait()
     print(f"pool ready: {pool.stats().total} proxies")
     for p in pool.list_proxies():
-        print(f"  {p.url}  ({p.name})")
+        ip = f"  ip={p.real_ip}" if p.real_ip else ""
+        print(f"  {p.url}  ({p.name}){ip}")
     print("press Ctrl+C to stop (this CLI is for verification only)")
 
     signal.signal(signal.SIGINT, _handle_signal)

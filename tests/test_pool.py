@@ -39,7 +39,7 @@ class FakeController:
         self.stopped = True
 
 
-def make_pool(monkeypatch, sub_nodes=None, alive=True, plan_proxies=None, config=None):
+def make_pool(monkeypatch, sub_nodes=None, alive=True, plan_proxies=None, config=None, probe_real_ip=False):
     from clash_proxy_pool.mihomo import MihomoPlan
 
     if sub_nodes is None:
@@ -58,7 +58,7 @@ def make_pool(monkeypatch, sub_nodes=None, alive=True, plan_proxies=None, config
     monkeypatch.setattr("clash_proxy_pool.pool.MihomoController.create",
                         lambda plan, bin_path, pool_id: FakeController(alive=alive))
     monkeypatch.setattr("clash_proxy_pool.pool.SubscriptionFetcher", lambda *a, **k: DummyFetcher(sub_nodes))
-    return ProxyPool(config or PoolConfig(sub_urls=["https://example.com/sub"]))
+    return ProxyPool(config or PoolConfig(sub_urls=["https://example.com/sub"]), probe_real_ip=probe_real_ip)
 
 
 class DummyFetcher:
@@ -132,3 +132,58 @@ def test_context_manager_closes(monkeypatch):
 def test_stats_reports_failed_subscriptions(monkeypatch):
     pool = make_pool(monkeypatch)
     assert pool.stats().failed_subscriptions == 0
+
+
+def test_probe_disabled_event_ready_immediately(monkeypatch):
+    pool = make_pool(monkeypatch)  # probe_real_ip=False
+    assert pool.real_ips_ready.is_set()
+
+
+def test_probe_enabled_populates_real_ip(monkeypatch):
+    monkeypatch.setattr("clash_proxy_pool.pool.probe_real_ip", lambda url, **k: "1.2.3.4")
+    pool = make_pool(monkeypatch, probe_real_ip=True)
+    assert pool.real_ips_ready.wait(5)
+    assert pool.list_proxies()[0].real_ip == "1.2.3.4"
+
+
+def test_probe_enabled_all_failed_sets_event(monkeypatch):
+    monkeypatch.setattr("clash_proxy_pool.pool.probe_real_ip", lambda url, **k: None)
+    pool = make_pool(monkeypatch, probe_real_ip=True)
+    assert pool.real_ips_ready.wait(5)
+    assert pool.list_proxies()[0].real_ip is None
+    assert pool.stats().total == 1  # 探测失败不影响池本身
+
+
+def test_wait_real_ips_waits_for_probing(monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    blocker = threading.Event()
+    monkeypatch.setattr(
+        "clash_proxy_pool.pool.probe_real_ip",
+        lambda url, **k: (blocker.wait(timeout=5), "1.2.3.4")[1],
+    )
+    pool = make_pool(monkeypatch, probe_real_ip=True)
+    assert not pool.real_ips_ready.is_set()  # 探测未完
+
+    results = []
+    t = threading.Thread(target=lambda: results.append(asyncio.run(pool.wait_real_ips())))
+    t.start()
+    time.sleep(0.2)
+    assert t.is_alive()  # 还有未完成探测 → 异步函数挂起
+    blocker.set()
+    t.join(timeout=5)
+    assert not t.is_alive()
+    assert results == [None]  # 全部完成 → 通过
+    assert pool.real_ips_ready.is_set()
+    assert pool.list_proxies()[0].real_ip == "1.2.3.4"
+
+
+def test_wait_real_ips_after_close_raises(monkeypatch):
+    import asyncio
+
+    pool = make_pool(monkeypatch)
+    pool.close()
+    with pytest.raises(PoolClosedError):
+        asyncio.run(pool.wait_real_ips())

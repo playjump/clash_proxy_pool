@@ -38,6 +38,27 @@ pool.stats()
 pool.close()          # 停止 mihomo
 ```
 
+### 真实出口 IP 探测
+
+创建池时传 `probe_real_ip=True` 即在后台探测每个节点的真实出口 IP（按序请求
+`api.ipify.org` → `api.ip.sb` → `icanhazip.com` → `ipinfo.io`，失败自动切换下一个），
+结果写入 `proxy.real_ip`；探测失败不阻塞池，`real_ip` 保持 `None`。
+
+```python
+import asyncio
+
+pool = ProxyPool(PoolConfig(sub_urls=["https://example.com/sub"]), probe_real_ip=True)
+
+# 事件：全部探测完成后置位（未启用探测时立即置位）
+pool.real_ips_ready.wait()
+
+# 或异步等待：还有代理未探测完时挂起，全部完成后返回
+asyncio.run(pool.wait_real_ips())
+
+for p in pool.list_proxies():
+    print(p.name, p.real_ip)
+```
+
 `requests` 用法：
 
 ```python
@@ -50,6 +71,7 @@ resp = requests.get("https://httpbin.org/ip", proxies={"http": proxy.url, "https
 
 ```bash
 clash-proxy-pool --url https://example.com/sub --max-ips 10
+clash-proxy-pool --url https://example.com/sub --probe-ip   # 启动时探测真实出口 IP 并打印
 ```
 
 ## 设计
@@ -66,4 +88,4 @@ uv run pytest -m integration   # 需要真实订阅（环境变量 CLASH_PROXY_P
 
 ## MVP 边界
 
-异步获取、真实出口 IP 检测、健康检查/自动换节点、订阅自动刷新、多进程共享、持有超时回收、Windows 支持均未实现（见设计文档 §11）。
+异步获取、健康检查/自动换节点、订阅自动刷新、多进程共享、持有超时回收、Windows 支持均未实现（见设计文档 §11）。

@@ -80,6 +80,18 @@ def test_acquire_returns_copy_not_internal_state():
     assert pool.stats().in_use == 1  # 内部状态不受影响
 
 
+def test_set_real_ip_updates_proxy():
+    pool = make_pool(1)
+    pool.set_real_ip("0", "1.2.3.4")
+    assert pool.list_proxies()[0].real_ip == "1.2.3.4"
+
+
+def test_set_real_ip_unknown_id_is_noop():
+    pool = make_pool(1)
+    pool.set_real_ip("nope", "1.2.3.4")  # 不抛
+    assert pool.list_proxies()[0].real_ip is None
+
+
 def test_stats_totals():
     pool = make_pool(3)
     a = pool.acquire()
