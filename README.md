@@ -4,9 +4,36 @@
 
 ## 安装
 
+包尚未发布到 PyPI，需通过 git 安装（仓库：`github.com/playjump/clash_proxy_pool`）。
+
+**pip：**
+
 ```bash
-pip install clash-proxy-pool
+pip install git+https://github.com/playjump/clash_proxy_pool.git
 ```
+
+**uv：**
+
+在项目里作为依赖添加：
+
+```bash
+uv add git+https://github.com/playjump/clash_proxy_pool.git
+```
+
+在虚拟环境中安装：
+
+```bash
+uv pip install git+https://github.com/playjump/clash_proxy_pool.git
+```
+
+作为 CLI 工具全局安装（提供 `clash-proxy-pool` 命令）：
+
+```bash
+uv tool install git+https://github.com/playjump/clash_proxy_pool.git
+```
+
+锁定到指定提交或分支：在仓库 URL 后加 `@<commit|branch>`，如
+`git+https://github.com/playjump/clash_proxy_pool.git@main`。
 
 首次创建池时自动下载 mihomo 二进制（缓存于 `~/.cache/clash-proxy-pool/`）。
 
