@@ -167,3 +167,45 @@ def test_acquire_shared_excludes_urls():
     pool.acquire()  # 独占占用唯一代理
     # shared 同样要尊重 exclude_urls（旧实现会无视排除返回代理）
     assert pool.acquire(shared=True, exclude_urls={"127.0.0.1:7900"}) is None
+
+
+def test_mark_down_excludes_from_acquire():
+    pool = make_pool(2)
+    pool.mark_down("0")
+    assert pool.stats().down == 1
+    assert pool.stats().available == 1
+    got = {pool.acquire().proxy_id for _ in range(1)}
+    assert "0" not in got  # down 的代理不会再被独占获取
+
+
+def test_mark_down_only_acts_on_available():
+    pool = make_pool(1)
+    p = pool.acquire()  # 现在是 in_use
+    pool.mark_down(p.proxy_id)  # no-op
+    assert pool.stats().in_use == 1
+    assert pool.stats().down == 0
+    pool.mark_down("nope")  # 未知 id no-op，不抛
+    pool.release(p)  # 回到 available，mark_down 才生效
+    pool.mark_down("0")
+    pool.mark_down("0")  # 已 down 再 mark_down 幂等
+    assert pool.stats().down == 1
+
+
+def test_mark_up_restores_available():
+    pool = make_pool(1)
+    pool.mark_down("0")
+    pool.mark_up("0")
+    assert pool.stats().down == 0
+    assert pool.stats().available == 1
+    assert pool.acquire() is not None
+    pool.release("0")  # 回到 available，mark_up 才 no-op
+    pool.mark_up("0")  # available 再 mark_up no-op
+    pool.mark_up("nope")  # 未知 id no-op
+    assert pool.stats().available == 1
+
+
+def test_stats_down_counts():
+    pool = make_pool(3)
+    pool.mark_down("0")
+    pool.mark_down("1")
+    assert pool.stats().down == 2

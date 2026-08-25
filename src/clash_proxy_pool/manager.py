@@ -64,6 +64,22 @@ class PoolManager:
             # acquired_at 保留为"上次使用时间"，release 不清零
             p.usage_count += 1
 
+    def mark_down(self, proxy_id: str) -> None:
+        """仅 available → down；其余状态或未知 id 一律 no-op。"""
+        with self._lock:
+            p = self._proxies.get(proxy_id)
+            if p is None or p.status != "available":
+                return
+            p.status = "down"
+
+    def mark_up(self, proxy_id: str) -> None:
+        """仅 down → available；其余状态或未知 id 一律 no-op。"""
+        with self._lock:
+            p = self._proxies.get(proxy_id)
+            if p is None or p.status != "down":
+                return
+            p.status = "available"
+
     def set_real_ip(self, proxy_id: str, ip: str) -> None:
         with self._lock:
             p = self._proxies.get(proxy_id)
@@ -78,9 +94,11 @@ class PoolManager:
         with self._lock:
             total = len(self._proxies)
             in_use = sum(1 for p in self._proxies.values() if p.status == "in_use")
+            down = sum(1 for p in self._proxies.values() if p.status == "down")
             return PoolStats(
                 total=total,
-                available=total - in_use,
+                available=total - in_use - down,
                 in_use=in_use,
+                down=down,
                 total_usage_count=sum(p.usage_count for p in self._proxies.values()),
             )
