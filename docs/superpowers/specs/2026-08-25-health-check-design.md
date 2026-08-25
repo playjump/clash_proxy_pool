@@ -17,21 +17,35 @@
 - 不引入 mihomo external-controller API
 - 不自动移除节点（down 是临时状态，检查到恢复即回 available）
 
-## 2. 检查方式：方案 A —— 经 listener 的 HTTP 204 探活
+## 2. 检查方式：方案 A —— 经 listener 的 HTTP 204 探活（双目标并发）
 
-对每个代理的 listener URL 发起 `GET http://www.gstatic.com/generate_204`，
-收到 2xx（实际恒为 204）即健康。
+对每个代理的 listener URL **并发**发起两个探测请求：
+
+- `http://www.gstatic.com/generate_204` —— Google 探活端点（Chrome/mihomo 同款），
+  验证境外出口
+- `http://connect.rom.miui.com/generate_204` —— 小米网络检测端点（国内托管），
+  验证国内出口
+
+**先到 2xx 者胜**：任一目标返回 2xx 即健康，另一路结果丢弃。不做出口国内外判别，
+境外出口节点走 gstatic、国内出口节点走 miui，两种都能覆盖。
 
 理由：
 
 - 池内每个 listener 通过 SpecialProxy 固定到单一节点（与 `probe_real_ip` 同一机制），
   经 listener 的请求验证的是**真实出网能力**——mihomo 进程、节点配置、节点出口一次测完
-- `http://www.gstatic.com/generate_204` 是行业标准探活端点：Chrome 在线检测、
-  mihomo/clash 内置健康检查默认 URL 均用它；专为高频自动化探测设计，无鉴权无风控；
-  流量从节点出口出去，请求来源 IP 是节点而非池主机
-- 备选：`http://cp.cloudflare.com/generate_204`（同款端点，实测可通）。
-  探测目标做成可配置项，默认 gstatic
-- 已实测（本机经代理）：gstatic 204 @ 0.15s，cloudflare 204 @ 0.13s
+- 两个端点都是专为高频自动化探活设计的（Chrome/mihomo 默认探活、小米手机网络检测），
+  无鉴权无风控；流量从节点出口出去，请求来源 IP 是节点而非池主机
+- 已实测：gstatic 204 @ 0.15s（本机经代理）、miui 204 @ 0.07s（国内直连）
+- 探测目标列表可配置（见 §5）
+
+### 并发与取消语义（requests 的尽力而为取消）
+
+- 每个代理的探测用 `ThreadPoolExecutor(len(targets))` 同时发起全部目标请求，
+  `wait(FIRST_COMPLETED)` 取首个 2xx
+- 胜出后其余 future 立即 `cancel()`：尚未真正发出的请求被取消；
+  已在飞行中的请求无法从外部掐断 TCP（requests 语义），会自行运行至
+  `health_check_timeout`（默认 5s）后被回收，结果丢弃
+- 被丢弃的请求不影响本轮判定；代价是每轮至多一个界内后台线程多活 ≤5s，可接受
 
 ## 3. 架构
 
@@ -62,7 +76,8 @@ class HealthChecker:
 每轮：
   1. is_mihomo_alive() 为假 → 本轮直接跳过（日志告警），不标记任何代理
   2. 取 status ∈ {available, down} 的代理快照（manager.list_proxies()）
-  3. 并发限 max_concurrency，逐个 GET 探测目标（超时 timeout）
+  3. 并发限 max_concurrency，对每个代理并发探测全部目标（§2 的并发/取消语义）：
+     任一目标 2xx → 本轮成功；全部失败 → 本轮失败
   4. 结果记入本检查器的连续失败计数（down 代理与 available 分开判断恢复/降级）：
      - available 且本轮失败 → 计数 +1；达到 max_failures → manager.mark_down(proxy_id)
      - down 且本轮成功 → manager.mark_up(proxy_id)（1 次即恢复），计数清零
@@ -74,7 +89,9 @@ class HealthChecker:
 
 `probe.py` 中"经指定代理 URL 发 HTTP 请求"的部分抽取为公共 helper
 （如 `request_through_proxy(url, proxy_url, timeout) -> requests.Response | None`），
-`probe_real_ip` 与 `HealthChecker` 共用。`probe_real_ip` 的多服务切换逻辑保持不变。
+`probe_real_ip` 与 `HealthChecker` 共用。`probe_real_ip` 的多服务切换逻辑保持不变；
+HealthChecker 的"并发多目标先到者胜"逻辑（`probe_any(proxy_url, targets, timeout) -> bool`）
+独立于 probe_real_ip 的顺序切换逻辑。
 
 ## 4. 状态机与判定规则
 
@@ -110,7 +127,7 @@ class HealthChecker:
 | `health_check_interval` | float | `30.0` | 轮询间隔（秒） |
 | `health_check_timeout` | float | `5.0` | 单请求超时（秒） |
 | `health_check_concurrency` | int | `8` | 单轮并发探测上限 |
-| `health_check_target` | str | `"http://www.gstatic.com/generate_204"` | 探测目标 URL（可换成 cloudflare 等） |
+| `health_check_targets` | list[str] | `["http://www.gstatic.com/generate_204", "http://connect.rom.miui.com/generate_204"]` | 并发探测目标列表，先到 2xx 者胜 |
 | `health_check_max_failures` | int | `2` | 连续失败多少次标 down |
 
 ## 6. 公开 API 变化
@@ -137,12 +154,14 @@ class HealthChecker:
 health.py（用本地假 HTTP 服务器，可返回 204 / 500 / 挂起）：
 
 - available 代理探测成功 → 保持 available，计数清零
-- 连续 2 轮失败 → mark_down；随后 `acquire()` 返回 None（被排除）
+- 双目标先到者胜：一端返回 204 即通过，另一端（挂起）被取消、结果丢弃
+- 两端都失败 → 计本轮失败；连续 2 轮 → mark_down；随后 `acquire()` 返回 None（被排除）
 - down 代理探测成功 1 次 → 恢复 available，`acquire()` 可取到
 - 1 次失败不降级（防抖），计数在成功后清零
 - mihomo 进程死 → 本轮跳过，无任何状态变化
 - in_use 代理不参与探测（不被打扰、不被降级）
 - 并发上限生效（假服务器记录同时活跃连接数）
+- 配置单目标列表（1 个元素）时退化为单目标探测，行为不变
 
 manager.py：
 
@@ -158,8 +177,12 @@ pool.py / cli.py：
 
 ## 9. 依赖与风险
 
-- **探测流量成本**：每代理每轮 1 个 204 请求，默认 30s/轮，对节点商无感
-- **误判场景**：节点出口在国内时访问 gstatic 会失败 → 误标 down。
-  本池场景（翻墙爬虫）下 Google 可达性即可用性的合理指标，接受该偏差
+- **探测流量成本**：每代理每轮最多 2 个 204 请求（双目标并发），默认 30s/轮，
+  对节点商无感
+- **双目标覆盖**：gstatic 覆盖境外出口、miui 覆盖国内出口，节点最终出口在国内/国外
+  均不会误判；仅当两种端点都不可达（如出口网络同时屏蔽 Google 与国内直连的极端情况）
+  才判 down，此时该节点对本池用途也基本不可用，接受该偏差
+- **尽力而为取消**：飞行中的请求会自行运行至超时（≤5s）后回收，每轮至多一个
+  界内后台线程多存活 ≤5s，有界且不影响判定
 - **LAN Clash 怪癖**（本机环境代理偶发拒连）：探测请求显式传 `proxies` 参数
   覆盖环境代理（沿用 probe.py 已有做法），探测流量只走池内 listener
