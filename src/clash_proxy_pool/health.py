@@ -110,9 +110,10 @@ class HealthChecker:
                     probe_any, p.url, targets, self._config.health_check_timeout
                 )] = p
             for future, p in futures.items():
+                ok = future.result()
                 if self._stop.is_set():
                     break
-                self._apply_result(p, future.result())
+                self._apply_result(p, ok)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
         # 一轮完整跑完才剪除已不在快照中的失败计数（代理集当前静态，纯防御）

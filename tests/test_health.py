@@ -1,3 +1,4 @@
+import logging
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from clash_proxy_pool import health
@@ -48,7 +49,6 @@ def test_probe_any_empty_targets_returns_false():
     assert health.probe_any("http://127.0.0.1:1", [], 1.0) is False
 
 
-import logging
 import threading
 import time
 
@@ -207,6 +207,35 @@ def test_check_once_stop_before_round_probes_nothing():
         checker.check_once()
         assert manager.stats().down == 0  # 未应用任何结果
         assert ListenerHandler.max_active == 0  # 未发出任何探测
+    finally:
+        l.close()
+
+
+def test_check_once_stop_mid_round_applies_no_results(monkeypatch):
+    """stop 在探测飞行中置位：结果不得再应用（mark_down/mark_up 绝不晚于 stop）。"""
+    l = FakeListener()
+    try:
+        manager, checker = make_checker(l.url, targets=[f"{l.url}{BAD}"], max_failures=1)
+        release = threading.Event()
+        called = []
+
+        def blocking_probe_any(proxy_url, targets, timeout):
+            called.append(proxy_url)
+            release.wait(timeout=5.0)
+            return False
+
+        monkeypatch.setattr(health, "probe_any", blocking_probe_any)
+        t = threading.Thread(target=checker.check_once)
+        t.start()
+        deadline = time.monotonic() + 2.0
+        while len(called) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(called) == 2  # 两个探测都已进入阻塞（提交阶段已完成，apply 已阻塞在 result）
+        checker._stop.set()  # close 发生在探测飞行中
+        release.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()  # check_once 正常返回
+        assert manager.stats().down == 0  # stop 之后未应用任何标记
     finally:
         l.close()
 
