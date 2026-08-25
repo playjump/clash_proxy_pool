@@ -200,3 +200,42 @@ def test_wait_real_ips_after_close_raises(monkeypatch):
     pool.close()
     with pytest.raises(PoolClosedError):
         asyncio.run(pool.wait_real_ips())
+
+
+class FakeHealthChecker:
+    instances = []
+
+    def __init__(self, manager, is_mihomo_alive, config):
+        FakeHealthChecker.instances.append(self)
+        self.started = False
+        self.stopped = False
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_health_check_off_by_default(monkeypatch):
+    monkeypatch.setattr("clash_proxy_pool.pool.HealthChecker", FakeHealthChecker)
+    FakeHealthChecker.instances.clear()
+    pool = make_pool(monkeypatch)
+    try:
+        assert FakeHealthChecker.instances == []
+    finally:
+        pool.close()
+
+
+def test_health_check_starts_and_stops(monkeypatch):
+    monkeypatch.setattr("clash_proxy_pool.pool.HealthChecker", FakeHealthChecker)
+    FakeHealthChecker.instances.clear()
+    pool = make_pool(monkeypatch, config=PoolConfig(
+        sub_urls=["https://example.com/sub"], health_check=True
+    ))
+    try:
+        assert len(FakeHealthChecker.instances) == 1
+        assert FakeHealthChecker.instances[0].started
+    finally:
+        pool.close()
+    assert FakeHealthChecker.instances[0].stopped

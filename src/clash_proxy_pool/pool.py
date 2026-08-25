@@ -19,6 +19,7 @@ from .config import (
     SubscriptionError,
 )
 from .fetcher import FetchedNode, SubscriptionFetcher
+from .health import HealthChecker
 from .manager import PoolManager
 from .mihomo import MihomoController, build_mihomo_plan, ensure_mihomo_bin
 from .probe import probe_real_ip
@@ -52,6 +53,7 @@ class ProxyPool:
     ):
         self._config = config
         self._closed = False
+        self._health: HealthChecker | None = None
         self._pool_id = uuid.uuid4().hex[:8]
         _acquire_pool_slot(self._pool_id)
         try:
@@ -82,6 +84,11 @@ class ProxyPool:
                 ).start()
             else:
                 self.real_ips_ready.set()
+            if config.health_check:
+                self._health = HealthChecker(
+                    self._manager, self._controller.is_alive, config
+                )
+                self._health.start()
         except BaseException:
             _release_pool_slot(self._pool_id)
             raise
@@ -143,6 +150,8 @@ class ProxyPool:
         if self._closed:
             return
         self._closed = True
+        if self._health is not None:
+            self._health.stop()
         try:
             self._controller.stop()
         finally:
