@@ -110,3 +110,25 @@ def test_proxy_explicitly_used_for_http_and_https(monkeypatch):
     assert proxy_calls and all(
         p == {"http": "http://127.0.0.1:7891", "https": "http://127.0.0.1:7891"} for p in proxy_calls
     )
+
+
+def test_request_through_proxy_returns_response(monkeypatch):
+    captured = {}
+
+    def get(url, **kwargs):
+        captured.update(url=url, proxies=kwargs.get("proxies"), timeout=kwargs.get("timeout"))
+        return FakeResp("ok", status=204)
+
+    monkeypatch.setattr(requests, "get", get)
+    resp = probe.request_through_proxy("http://t/g", "http://127.0.0.1:1", 3.0)
+    assert resp.status == 204
+    assert captured["proxies"] == {"http": "http://127.0.0.1:1", "https": "http://127.0.0.1:1"}
+    assert captured["timeout"] == 3.0
+
+
+def test_request_through_proxy_returns_none_on_error(monkeypatch):
+    def get(url, **kwargs):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr(requests, "get", get)
+    assert probe.request_through_proxy("http://t/g", "http://127.0.0.1:1", 3.0) is None

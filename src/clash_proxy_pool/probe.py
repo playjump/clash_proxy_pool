@@ -37,6 +37,23 @@ def _is_valid_ip(text: str) -> bool:
         return False
 
 
+def request_through_proxy(
+    url: str, proxy_url: str, timeout: float
+) -> requests.Response | None:
+    """经 proxy_url 发 GET；传输层失败/超时返回 None，HTTP 状态码由调用方判断。"""
+    try:
+        # 显式 proxies 覆盖环境变量代理（本机 LAN Clash 偶发拒连），
+        # 保证探测流量只走池内 listener
+        return requests.get(
+            url,
+            proxies={"http": proxy_url, "https": proxy_url},
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT},
+        )
+    except requests.RequestException:
+        return None
+
+
 def probe_real_ip(
     proxy_url: str,
     services: list[str] | None = None,
@@ -48,19 +65,14 @@ def probe_real_ip(
     切换下一个；全部失败返回 None（调用方决定如何记录，绝不抛出）。
     """
     for url in services or DEFAULT_IP_SERVICES:
+        resp = request_through_proxy(url, proxy_url, timeout)
+        if resp is None:
+            continue
         try:
-            # 显式 proxies 覆盖环境变量代理（本机 LAN Clash 偶发拒连），
-            # 保证探测流量只走池内 listener
-            resp = requests.get(
-                url,
-                proxies={"http": proxy_url, "https": proxy_url},
-                timeout=timeout,
-                headers={"User-Agent": USER_AGENT},
-            )
             resp.raise_for_status()
-            ip = resp.text.strip()
-            if _is_valid_ip(ip):
-                return ip
         except requests.RequestException:
             continue
+        ip = resp.text.strip()
+        if _is_valid_ip(ip):
+            return ip
     return None
