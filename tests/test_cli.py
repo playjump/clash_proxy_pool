@@ -82,3 +82,22 @@ def test_cli_requires_url(monkeypatch):
     monkeypatch.setattr(cli, "ProxyPool", FakePool)
     with pytest.raises(SystemExit):
         cli.main([])
+
+
+def test_cli_prints_down_status(monkeypatch, capsys):
+    import threading
+
+    class DownPool(FakePool):
+        def list_proxies(self):
+            return [ProxyInfo(proxy_id="0-A", name="A", address="127.0.0.1:7891",
+                              url="http://127.0.0.1:7891", status="down")]
+
+    monkeypatch.setattr(cli, "ProxyPool", DownPool)
+    stop_after = threading.Timer(0.1, lambda: monkeypatch.setattr(cli, "_CLI_STOP", True))
+    monkeypatch.setattr(cli, "_CLI_STOP", False)
+    stop_after.start()
+    try:
+        assert cli.main(["--url", "https://a.example/sub", "--max-ips", "3"]) == 0
+    finally:
+        stop_after.cancel()
+    assert "status=down" in capsys.readouterr().out

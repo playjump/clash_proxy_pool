@@ -47,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"pool ready: {pool.stats().total} proxies")
     for p in pool.list_proxies():
         ip = f"  ip={p.real_ip}" if p.real_ip else ""
-        print(f"  {p.url}  ({p.name}){ip}")
+        down = "  status=down" if p.status == "down" else ""
+        print(f"  {p.url}  ({p.name}){ip}{down}")
     print("press Ctrl+C to stop (this CLI is for verification only)")
 
     signal.signal(signal.SIGINT, _handle_signal)

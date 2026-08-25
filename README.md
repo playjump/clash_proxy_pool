@@ -97,6 +97,21 @@ proxy = pool.acquire()
 resp = requests.get("https://httpbin.org/ip", proxies={"http": proxy.url, "https": proxy.url}, timeout=10)
 ```
 
+### 健康检查
+
+后台周期性探测节点可用性：并发请求 gstatic（境外出口）与小米
+`connect.rom.miui.com/generate_204`（国内出口）两个 204 端点，先到 2xx 者胜——
+国内外出口都能覆盖。连续 2 轮失败标记 `status="down"` 并从 acquire 排除，
+探测通过 1 次自动恢复。默认关闭：
+
+```python
+pool = ProxyPool(PoolConfig(sub_urls=["https://example.com/sub"], health_check=True))
+```
+
+可用配置：`health_check_interval`（默认 30s）、`health_check_timeout`（5s）、
+`health_check_concurrency`（8）、`health_check_max_failures`（2）、
+`health_check_targets`（探测目标列表）。
+
 ## CLI（验证用）
 
 ```bash
