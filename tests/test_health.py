@@ -48,6 +48,7 @@ def test_probe_any_empty_targets_returns_false():
     assert health.probe_any("http://127.0.0.1:1", [], 1.0) is False
 
 
+import logging
 import threading
 import time
 
@@ -191,5 +192,73 @@ def test_lifecycle_start_stop():
         checker.stop()
         checker.stop()  # 幂等
         assert not checker._thread.is_alive()
+    finally:
+        l.close()
+
+
+def test_check_once_stop_before_round_probes_nothing():
+    """stop 已置位（close 之后）：本轮不发任何探测、不应用任何结果。"""
+    l = FakeListener()
+    try:
+        manager, checker = make_checker(l.url, targets=[f"{l.url}{BAD}"], max_failures=1)
+        checker._stop.set()  # 模拟 close() 后 stop 已置位
+        ListenerHandler.active = 0
+        ListenerHandler.max_active = 0
+        checker.check_once()
+        assert manager.stats().down == 0  # 未应用任何结果
+        assert ListenerHandler.max_active == 0  # 未发出任何探测
+    finally:
+        l.close()
+
+
+def test_check_once_all_in_use_no_probes(caplog):
+    l = FakeListener()
+    try:
+        manager, checker = make_checker(l.url, targets=[f"{l.url}{BAD}"], max_failures=1)
+        assert manager.acquire() is not None
+        assert manager.acquire() is not None  # 全部 in_use
+        ListenerHandler.active = 0
+        ListenerHandler.max_active = 0
+        with caplog.at_level(logging.WARNING, logger="clash_proxy_pool.health"):
+            checker.check_once()  # 不应抛异常
+        assert manager.stats().down == 0  # 未应用任何结果
+        assert manager.stats().in_use == 2
+        assert ListenerHandler.max_active == 0  # 无探测流量
+        assert any("no proxies" in r.message for r in caplog.records)
+    finally:
+        l.close()
+
+
+def test_check_once_empty_manager_returns_cleanly():
+    l = FakeListener()
+    try:
+        manager = PoolManager([])
+        config = PoolConfig(
+            sub_urls=["https://example.com/sub"],
+            health_check=True,
+            health_check_timeout=0.5,
+            health_check_concurrency=8,
+            health_check_targets=[f"{l.url}{OK}"],
+        )
+        checker = HealthChecker(manager, lambda: True, config)
+        ListenerHandler.active = 0
+        ListenerHandler.max_active = 0
+        checker.check_once()  # 不应抛异常
+        assert ListenerHandler.max_active == 0
+    finally:
+        l.close()
+
+
+def test_check_once_no_targets_warns_and_skips(caplog):
+    l = FakeListener()
+    try:
+        manager, checker = make_checker(l.url)
+        checker._config.health_check_targets = []
+        ListenerHandler.active = 0
+        ListenerHandler.max_active = 0
+        with caplog.at_level(logging.WARNING, logger="clash_proxy_pool.health"):
+            checker.check_once()  # 不应抛异常
+        assert ListenerHandler.max_active == 0  # 无探测流量
+        assert any("no targets configured" in r.message for r in caplog.records)
     finally:
         l.close()

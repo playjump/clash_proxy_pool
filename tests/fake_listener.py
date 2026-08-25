@@ -34,20 +34,25 @@ class ListenerHandler(BaseHTTPRequestHandler):
         try:
             path = self._path()
             if path == OK:
-                self.send_response(204)
-                self.end_headers()
+                self._respond(204)
             elif path == BAD:
-                self.send_response(500)
-                self.end_headers()
+                self._respond(500)
             elif path == SLOW_OK:
                 time.sleep(0.3)
-                self.send_response(204)
-                self.end_headers()
+                self._respond(204)
             else:  # HANG 及其他路径
                 time.sleep(30)
         finally:
             with ListenerHandler.lock:
                 ListenerHandler.active -= 1
+
+    def _respond(self, code: int) -> None:
+        try:
+            self.send_response(code)
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端已超时断开：向已关闭 socket 写响应产生的噪音静默掉
+            pass
 
     def log_message(self, *args):
         pass

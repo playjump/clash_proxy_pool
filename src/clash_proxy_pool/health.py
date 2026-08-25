@@ -56,6 +56,7 @@ class HealthChecker:
         self._is_mihomo_alive = is_mihomo_alive
         self._config = config
         self._failures: dict[str, int] = {}
+        self._mihomo_alive: bool | None = None  # 上一轮观测的 mihomo 存活状态（None=尚未观测）
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -79,8 +80,15 @@ class HealthChecker:
     def check_once(self) -> None:
         """跑一轮：mihomo 不活则跳过；对 available/down 代理并发探测并更新状态。"""
         if not self._is_mihomo_alive():
-            logger.warning("health check skipped: mihomo process not alive")
+            if self._mihomo_alive is not False:
+                logger.warning("health check skipped: mihomo process not alive")
+            else:
+                logger.debug("health check skipped: mihomo process not alive")
+            self._mihomo_alive = False
             return
+        if self._mihomo_alive is False:
+            logger.info("health check resumed: mihomo process alive")
+        self._mihomo_alive = True
         targets = self._config.health_check_targets
         if not targets:
             logger.warning("health check skipped: no targets configured")
@@ -89,17 +97,29 @@ class HealthChecker:
             p for p in self._manager.list_proxies() if p.status in ("available", "down")
         ]
         if not proxies:
+            logger.warning("health check skipped: no proxies to probe")
             return
         executor = ThreadPoolExecutor(max_workers=self._config.health_check_concurrency)
         try:
-            futures = {
-                executor.submit(probe_any, p.url, targets, self._config.health_check_timeout): p
-                for p in proxies
-            }
+            # 逐个提交并检查 stop：close 之后不再追加新探测，本轮尽快收敛
+            futures = {}
+            for p in proxies:
+                if self._stop.is_set():
+                    break
+                futures[executor.submit(
+                    probe_any, p.url, targets, self._config.health_check_timeout
+                )] = p
             for future, p in futures.items():
+                if self._stop.is_set():
+                    break
                 self._apply_result(p, future.result())
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+        # 一轮完整跑完才剪除已不在快照中的失败计数（代理集当前静态，纯防御）
+        if not self._stop.is_set():
+            seen = {p.proxy_id for p in proxies}
+            for pid in [pid for pid in self._failures if pid not in seen]:
+                del self._failures[pid]
 
     def _apply_result(self, proxy: ProxyInfo, ok: bool) -> None:
         if ok:
