@@ -85,6 +85,19 @@ def test_acquire_shared(monkeypatch):
     assert pool.acquire(shared=True) is not None
 
 
+def test_acquire_exclude_urls_passthrough(monkeypatch):
+    proxies = [
+        ProxyInfo(proxy_id="0-A", name="A", address="127.0.0.1:7891",
+                  url="http://127.0.0.1:7891"),
+        ProxyInfo(proxy_id="0-B", name="B", address="127.0.0.1:7892",
+                  url="http://127.0.0.1:7892"),
+    ]
+    pool = make_pool(monkeypatch, plan_proxies=proxies)
+    p = pool.acquire(exclude_urls={"127.0.0.1:7891"})
+    assert p is not None
+    assert p.address == "127.0.0.1:7892"
+
+
 def test_acquire_after_close_raises(monkeypatch):
     pool = make_pool(monkeypatch)
     pool.close()

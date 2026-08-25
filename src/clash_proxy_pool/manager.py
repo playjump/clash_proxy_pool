@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import random
 import threading
 import uuid
 from dataclasses import replace
@@ -14,6 +13,17 @@ from .config import ProxyInfo, PoolStats
 logger = logging.getLogger(__name__)
 
 
+def pick_by_usage_time(
+    proxies: list[ProxyInfo], exclude_urls: set[str] | None = None
+) -> ProxyInfo | None:
+    """从 proxies 中挑最早被使用的（acquired_at 最小，未使用过的优先），排除 exclude_urls 中的地址。"""
+    excluded = exclude_urls or set()
+    candidates = [p for p in proxies if p.address not in excluded]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda p: p.acquired_at or datetime.min)
+
+
 class PoolManager:
     """Owns proxy state transitions. All public methods are thread-safe."""
 
@@ -21,17 +31,19 @@ class PoolManager:
         self._proxies = {p.proxy_id: p for p in proxies}
         self._lock = threading.Lock()
 
-    def acquire(self, shared: bool = False) -> ProxyInfo | None:
+    def acquire(
+        self, shared: bool = False, exclude_urls: set[str] | None = None
+    ) -> ProxyInfo | None:
         with self._lock:
             if not self._proxies:
                 return None
             if shared:
-                p = random.choice(list(self._proxies.values()))
-                return replace(p)
+                p = pick_by_usage_time(list(self._proxies.values()), exclude_urls)
+                return replace(p) if p is not None else None
             available = [p for p in self._proxies.values() if p.status == "available"]
-            if not available:
+            p = pick_by_usage_time(available, exclude_urls)
+            if p is None:
                 return None
-            p = random.choice(available)
             p.status = "in_use"
             p.held_by = uuid.uuid4().hex  # 持有标记，MVP 不校验
             p.acquired_at = datetime.now()
@@ -49,7 +61,7 @@ class PoolManager:
                 return
             p.status = "available"
             p.held_by = None
-            p.acquired_at = None
+            # acquired_at 保留为"上次使用时间"，release 不清零
             p.usage_count += 1
 
     def set_real_ip(self, proxy_id: str, ip: str) -> None:

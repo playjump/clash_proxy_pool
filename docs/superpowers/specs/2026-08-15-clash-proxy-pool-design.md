@@ -110,8 +110,8 @@ class PoolStats:
 ```python
 pool = ProxyPool(PoolConfig(sub_urls=[...], max_ips=10))
 
-pool.acquire(shared=False)          # 同步+独占：无可用 → None
-pool.acquire(shared=True)           # 同步+共享：任何代理都能拿（状态不变）
+pool.acquire(shared=False, exclude_urls=None)  # 同步+独占：无可用 → None；exclude_urls 排除对应 address 的代理
+pool.acquire(shared=True, exclude_urls=None)   # 同步+共享：任何代理都能拿（状态不变）
 pool.release(proxy)                 # 接受 ProxyInfo 或 proxy_id；usage_count +1
 pool.list_proxies() -> list[ProxyInfo]
 pool.stats() -> PoolStats
@@ -121,9 +121,10 @@ pool.close()                        # 停止 mihomo、释放资源
 
 语义细节：
 - **release 宽松策略**：不做持有者校验；release 总是把代理标记为可用（幂等——对已 available 的代理 release 是 no-op 并告警记录）。爬虫崩溃不归还的场景下宽松优于严格。
-- **shared acquire**：从全部代理中随机挑一个，不改状态，可同时借给多个调用者；使用次数仍按 release 累计。
-- **独占 acquire**：只从 available 集合随机挑一个；标记 in_use、记录 held_by/acquired_at。
-- **分配策略**：随机（均匀分散）。封装在 PoolManager 内，后续可换（最少使用/轮询）。
+- **shared acquire**：从全部代理中按使用时间挑最早被使用的（状态不变，未使用过的优先），可同时借给多个调用者；使用次数仍按 release 累计。
+- **独占 acquire**：只从 available 集合按使用时间挑最早被使用的；标记 in_use、记录 held_by/acquired_at。
+- **分配策略**：最先使用优先（`acquired_at` 最小者；`acquired_at` 在 release 时保留，作"上次使用时间"；未使用过视为最早）。封装在 `PoolManager.pick_by_usage_time` 内，后续可换。
+- **exclude_urls**：排除集合内 `address` 的代理；独占模式下全部可用代理被排除 → None。
 - 池已 close 后调用 → 抛 `PoolClosedError`。
 
 ## 6. mihomo 集成

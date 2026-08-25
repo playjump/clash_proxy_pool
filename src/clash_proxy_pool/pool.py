@@ -86,11 +86,13 @@ class ProxyPool:
             _release_pool_slot(self._pool_id)
             raise
 
-    def acquire(self, shared: bool = False) -> ProxyInfo | None:
+    def acquire(
+        self, shared: bool = False, exclude_urls: set[str] | None = None
+    ) -> ProxyInfo | None:
         self._ensure_open()
         if not self._controller.is_alive():
             raise MihomoError("mihomo process exited unexpectedly")
-        return self._manager.acquire(shared=shared)
+        return self._manager.acquire(shared=shared, exclude_urls=exclude_urls)
 
     def release(self, proxy: ProxyInfo | str) -> None:
         self._ensure_open()

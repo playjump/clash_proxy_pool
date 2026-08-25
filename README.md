@@ -47,7 +47,7 @@ pool = ProxyPool(PoolConfig(
     max_ips=10,
 ))
 
-# 独占获取：只返回当前未被占用的代理；无可用时返回 None
+# 独占获取：只返回当前未被占用的代理；优先给最早被使用的（未用过的最优先）；无可用时返回 None
 proxy = pool.acquire()
 if proxy:
     print(proxy.url)          # http://127.0.0.1:7891
@@ -56,6 +56,9 @@ if proxy:
 
 # 共享获取：任何代理都能拿（不占用）
 proxy = pool.acquire(shared=True)
+
+# 排除指定地址（如刚失效的代理），set 内是 ProxyInfo.address
+proxy = pool.acquire(exclude_urls={"127.0.0.1:7892"})
 
 # 用完后归还（归还次数 +1）
 pool.release(proxy)

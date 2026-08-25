@@ -126,3 +126,44 @@ def test_concurrent_acquire_release_consistent():
     assert not errors
     assert pool.stats().total_usage_count == total * 8
     assert pool.stats().available == 4
+
+
+# --- 按使用时间选取（最先使用的优先，未使用过的最优先） + exclude_urls ---
+
+
+def test_acquire_picks_earliest_used_proxy():
+    pool = make_pool(2)
+    a = pool.acquire()  # 全部未用 → 取第一个 "0"
+    b = pool.acquire()  # "0" 被占 → 只能取 "1"
+    pool.release(a)
+    pool.release(b)
+    # "0" 最早被使用 → 再次获取时应优先给 "0"
+    assert pool.acquire().proxy_id == "0"
+
+
+def test_acquire_prefers_never_used_proxy():
+    pool = make_pool(2)
+    a = pool.acquire()  # 未用优先 → "0"
+    pool.release(a)
+    # "1" 从未被使用 → 优先于用过的 "0"
+    assert pool.acquire().proxy_id == "1"
+
+
+def test_acquire_excludes_urls():
+    pool = make_pool(3)  # 地址 7900/7901/7902
+    p = pool.acquire(exclude_urls={"127.0.0.1:7902"})
+    assert p is not None
+    assert p.address not in {"127.0.0.1:7902"}
+
+
+def test_acquire_exclude_all_returns_none():
+    pool = make_pool(2)
+    # 全部被排除 → None
+    assert pool.acquire(exclude_urls={"127.0.0.1:7900", "127.0.0.1:7901"}) is None
+
+
+def test_acquire_shared_excludes_urls():
+    pool = make_pool(1)
+    pool.acquire()  # 独占占用唯一代理
+    # shared 同样要尊重 exclude_urls（旧实现会无视排除返回代理）
+    assert pool.acquire(shared=True, exclude_urls={"127.0.0.1:7900"}) is None
