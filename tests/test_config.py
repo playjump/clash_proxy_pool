@@ -37,3 +37,21 @@ def test_pool_stats_defaults():
 def test_exceptions_inherit_base():
     for exc in (SubscriptionError, MihomoError, PoolClosedError, PoolAlreadyExistsError):
         assert issubclass(exc, ProxyPoolError)
+
+
+def test_pool_config_health_defaults():
+    c = PoolConfig(sub_urls=["https://example.com/sub"])
+    assert c.health_check is False
+    assert c.health_check_interval == 30.0
+    assert c.health_check_timeout == 5.0
+    assert c.health_check_concurrency == 8
+    assert c.health_check_targets == [
+        "http://www.gstatic.com/generate_204",
+        "http://connect.rom.miui.com/generate_204",
+    ]
+    assert c.health_check_max_failures == 2
+
+
+def test_pool_stats_down_default():
+    s = PoolStats()
+    assert s.down == 0

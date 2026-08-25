@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -36,6 +36,15 @@ class PoolConfig:
     listen_host: str = "127.0.0.1"
     listen_port_start: int = 7891
     mihomo_bin: Path | None = None
+    health_check: bool = False
+    health_check_interval: float = 30.0
+    health_check_timeout: float = 5.0
+    health_check_concurrency: int = 8
+    health_check_targets: list[str] = field(default_factory=lambda: [
+        "http://www.gstatic.com/generate_204",
+        "http://connect.rom.miui.com/generate_204",
+    ])
+    health_check_max_failures: int = 2
 
 
 @dataclass
@@ -60,5 +69,6 @@ class PoolStats:
     total: int = 0
     available: int = 0
     in_use: int = 0
+    down: int = 0
     total_usage_count: int = 0
     failed_subscriptions: int = 0
