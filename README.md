@@ -68,6 +68,44 @@ pool.stats()
 pool.close()          # 停止 mihomo
 ```
 
+### 返回值详情
+
+`acquire()` 与 `list_proxies()` 都返回 `ProxyInfo` 对象（可 `from clash_proxy_pool import ProxyInfo`）。
+每次调用返回的是**副本**，修改返回值不影响池内状态。字段：
+
+| 字段 | 类型 | 含义 |
+|------|------|------|
+| `proxy_id` | `str` | 池内唯一 ID |
+| `name` | `str` | 订阅中的节点名 |
+| `address` | `str` | `host:port`，也是 `acquire(exclude_urls=...)` 的排除键 |
+| `url` | `str` | 完整代理地址（mixed HTTP+SOCKS5），如 `http://127.0.0.1:7891` |
+| `real_ip` | `str \| None` | 真实出口 IP；未启用探测或探测未完成时为 `None` |
+| `status` | `str` | `available` / `in_use` / `down`，见下表 |
+| `usage_count` | `int` | 累计归还次数（每次 `release` +1） |
+| `held_by` | `str \| None` | 持有标记（uuid hex），仅 `in_use` 时有值 |
+| `acquired_at` | `datetime \| None` | 最近一次被获取的时间；归还后保留为"上次使用时间" |
+
+`status` 取值：
+
+| 值 | 含义 |
+|----|------|
+| `available` | 空闲，独占获取可选中 |
+| `in_use` | 被独占获取占用，健康检查跳过；`release` 后回到 `available` |
+| `down` | 健康检查连续失败被标记，独占获取不返回；探测通过后自动恢复 |
+
+**`acquire` 语义：**
+
+- **独占（默认）**：只在 `status == "available"` 中挑选，成功后标记为 `in_use` 并写入 `held_by`、`acquired_at`；无可用代理（含全部被排除）返回 `None`。
+- **共享（`shared=True`）**：任意状态（含 `in_use`/`down`）都能拿，不占用、不改状态。
+- `exclude_urls`：排除指定 `address` 的集合（如刚失效的代理）。
+- 挑选规则：独占与共享都优先返回最早被使用的（`acquired_at` 最小，从未被用过的优先）。
+- 池已关闭时抛 `PoolClosedError`；mihomo 进程异常退出时抛 `MihomoError`。
+
+**`list_proxies` 语义：**
+
+返回全部代理（`available`/`in_use`/`down` 都在内）的副本列表；配合 `stats()` 看池概览。
+池已关闭时抛 `PoolClosedError`。
+
 ### 真实出口 IP 探测
 
 创建池时传 `probe_real_ip=True` 即在后台探测每个节点的真实出口 IP（按序请求
